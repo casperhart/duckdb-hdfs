@@ -51,16 +51,15 @@ seed() {
         ATTACH '$stage/iotest/db.duckdb' AS db; CREATE TABLE db.t AS SELECT range AS i FROM range(100);
         DETACH db" &>/dev/null
     cp "$stage/test/data.parquet" "$stage/test/nested/more.parquet"
-    chmod 755 "$stage"
 
-    docker exec $container rm -rf /tmp/seed
-    docker cp -q "$stage" $container:/tmp/seed
+    # Streamed, not `docker cp`, which would keep the host's user ID.
     # The superuser bypasses permission checks, so only a run as another user
     # sees /permtest/locked refuse it.
-    docker exec $container bash -c "
+    COPYFILE_DISABLE=1 tar -C "$stage" -cf - . | docker exec -i $container bash -c "
         exec 2> >(grep -v log4j >&2)
+        dir=\$(mktemp -d) && tar -C \$dir -xf - &&
         hdfs dfs -rm -r -f -skipTrash /test /hidtest /permtest /iotest >/dev/null &&
-        hdfs dfs -put /tmp/seed/* / &&
+        hdfs dfs -put \$dir/* / &&
         hdfs dfs -chmod 700 /permtest/locked"
     echo "==> Seeded /test /hidtest /permtest /iotest"
 }
