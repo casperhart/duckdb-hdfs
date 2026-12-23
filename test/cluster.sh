@@ -53,9 +53,10 @@ seed() {
     cp "$stage/test/data.parquet" "$stage/test/nested/more.parquet"
 
     # Streamed, not `docker cp`, which would keep the host's user ID.
+    # --no-xattrs: macOS tar would otherwise add com.apple.provenance headers.
     # The superuser bypasses permission checks, so only a run as another user
     # sees /permtest/locked refuse it.
-    COPYFILE_DISABLE=1 tar -C "$stage" -cf - . | docker exec -i $container bash -c "
+    COPYFILE_DISABLE=1 tar --no-xattrs -C "$stage" -cf - . | docker exec -i $container bash -c "
         exec 2> >(grep -v log4j >&2)
         dir=\$(mktemp -d) && tar -C \$dir -xf - &&
         hdfs dfs -rm -r -f -skipTrash /test /hidtest /permtest /iotest >/dev/null &&
