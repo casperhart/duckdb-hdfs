@@ -1,14 +1,11 @@
 # name: test/sql/hdfs_permissions.test
 # description: Permission-error handling against a real HDFS, as a non-superuser.
 # group: [sql]
+# user: guest
 
-#
-# Run via test/scripts/run_hdfs_tests.sh, which invokes this file with
-# HADOOP_USER_NAME=guest — a plain user, unlike the main suite's superuser.
-# That matters: the HDFS superuser bypasses permission checks entirely, so it
-# can never see an AccessControlException. Fixtures (seeded by hdfs_up.sh):
-# /permtest/open (world-listable, holds a.csv) and /permtest/locked
-# (chmod 700, superuser-owned, holds b.csv).
+# The HDFS superuser bypasses permission checks, so this file runs as a plain
+# user. Fixtures: /permtest/open (world-listable, holds a.csv) and
+# /permtest/locked (mode 700, owned by the superuser, holds b.csv).
 
 require hdfs
 

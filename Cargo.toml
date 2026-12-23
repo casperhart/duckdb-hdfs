@@ -1,0 +1,33 @@
+[package]
+name = "hdfs"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license-file = "LICENSE"
+publish = false
+
+[lib]
+# cdylib is the extension; rlib lets the benchmark link the client.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Pinned: the filesystem part of DuckDB's V2 C API is unstable until v2.1.0, and
+# this commit selects the one DuckDB build the extension loads into. See
+# "Updating DuckDB" in the README.
+duckdb-neo = { git = "https://github.com/duckdb/duckdb-rs", rev = "a36070638ec110196e8e50e7332e01717acaab89", default-features = false, features = ["build-extension"] }
+hdfs-native = { git = "https://github.com/Kimahriman/hdfs-native", rev = "8f0f6588e54b97a37ff3a2d87a6027bb8f0aec72", features = ["kms-rustls-tls"] }
+bytes = "1"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+# The latency-proxy benchmark needs socket and timer support.
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "io-util", "time", "macros"] }
+
+[[bench]]
+name = "list_partitions"
+harness = false
+
+[profile.release]
+lto = "thin"
+strip = true

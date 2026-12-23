@@ -1,0 +1,50 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: make lint
+
+  # DuckDB's shared extension workflow builds against released versions, and the
+  # extension needs an unreleased one, so this builds with cargo directly.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, platform: linux_arm64 }
+          - { runner: macos-15, platform: osx_arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: make test
+      - run: make
+      # An absolute path: the macOS CLI uses the hardened runtime, which refuses
+      # to dlopen a relative one.
+      - name: Load the extension
+        run: '"$(scripts/duckdb.sh)" -unsigned -c "LOAD ''$PWD/build/hdfs.duckdb_extension''; SELECT hdfs_exists(NULL)"'
+      # The HDFS image is amd64 only.
+      - name: Test against HDFS
+        if: matrix.platform == 'linux_amd64'
+        run: test/cluster.sh up && make integration
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hdfs-${{ matrix.platform }}
+          path: build/hdfs.duckdb_extension
