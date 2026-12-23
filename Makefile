@@ -20,7 +20,7 @@ integration: all
 
 # DuckDB with the extension loaded.
 shell: all
-	"$$(scripts/duckdb.sh)" -unsigned -cmd "LOAD '$(EXTENSION)'"
+	"$$(scripts/duckdb.sh)" -unsigned -cmd "LOAD '$(abspath $(EXTENSION))'"
 
 lint:
 	cargo fmt --check

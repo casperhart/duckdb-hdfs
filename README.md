@@ -126,10 +126,11 @@ make shell    # opens DuckDB with the extension loaded
 ```
 
 `scripts/duckdb.sh` downloads the matching DuckDB CLI into `build/` and prints
-its path. To load the extension yourself, allow unsigned extensions:
+its path. To load the extension yourself, allow unsigned extensions and give an
+absolute path (on macOS the CLI refuses to load a relative one):
 
 ```sh
-"$(scripts/duckdb.sh)" -unsigned -c "LOAD 'build/hdfs.duckdb_extension'; FROM 'hdfs:///data/users.csv'"
+"$(scripts/duckdb.sh)" -unsigned -c "LOAD '$PWD/build/hdfs.duckdb_extension'; FROM 'hdfs:///data/users.csv'"
 ```
 
 ## Testing

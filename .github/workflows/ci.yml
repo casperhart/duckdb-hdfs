@@ -36,8 +36,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: make test
       - run: make
+      # An absolute path: the macOS CLI uses the hardened runtime, which refuses
+      # to dlopen a relative one.
       - name: Load the extension
-        run: '"$(scripts/duckdb.sh)" -unsigned -c "LOAD ''build/hdfs.duckdb_extension''; SELECT hdfs_exists(NULL)"'
+        run: '"$(scripts/duckdb.sh)" -unsigned -c "LOAD ''$PWD/build/hdfs.duckdb_extension''; SELECT hdfs_exists(NULL)"'
       # The HDFS image is amd64 only.
       - name: Test against HDFS
         if: matrix.platform == 'linux_amd64'
