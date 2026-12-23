@@ -1,0 +1,157 @@
+# name: test/sql/hdfs_io.test
+# description: Reads, writes and errors through DuckDB's own file users
+# group: [sql]
+
+require hdfs
+
+require parquet
+
+require-env HDFS_TEST_RUNNING 1
+
+# A file spanning several row groups, read back by many threads at once.
+statement ok
+COPY (SELECT range AS i, md5(range::VARCHAR) AS h FROM range(1000000)) TO 'hdfs://localhost:9000/iotest/big.parquet' (ROW_GROUP_SIZE 50000)
+
+query III
+SELECT count(*), sum(i), count(DISTINCT h) FROM 'hdfs://localhost:9000/iotest/big.parquet'
+----
+1000000	499999500000	1000000
+
+# Overwriting replaces the contents.
+statement ok
+COPY (SELECT 1 AS a) TO 'hdfs://localhost:9000/iotest/over.csv'
+
+statement ok
+COPY (SELECT 2 AS a) TO 'hdfs://localhost:9000/iotest/over.csv'
+
+query I
+SELECT a FROM 'hdfs://localhost:9000/iotest/over.csv'
+----
+2
+
+# No temporary file is left behind.
+query I
+SELECT name FROM hdfs_ls('hdfs://localhost:9000/iotest') ORDER BY name
+----
+big.parquet
+db.duckdb
+over.csv
+
+# Compressed writes and reads.
+statement ok
+COPY (SELECT range AS i FROM range(1000)) TO 'hdfs://localhost:9000/iotest/z.csv.gz'
+
+query I
+SELECT sum(i) FROM 'hdfs://localhost:9000/iotest/z.csv.gz'
+----
+499500
+
+# Partitioned writes, into a new directory and over an existing one.
+statement ok
+COPY (SELECT range % 3 AS p, range AS v FROM range(9)) TO 'hdfs://localhost:9000/iotest/parts' (FORMAT parquet, PARTITION_BY (p))
+
+statement ok
+COPY (SELECT range % 2 AS p, range AS v FROM range(4)) TO 'hdfs://localhost:9000/iotest/parts' (FORMAT parquet, PARTITION_BY (p), OVERWRITE)
+
+query II
+SELECT p, sum(v) FROM read_parquet('hdfs://localhost:9000/iotest/parts/*/*.parquet', hive_partitioning = true) GROUP BY p ORDER BY p
+----
+0	2
+1	4
+
+# Whole-file readers, and the metadata DuckDB takes from a glob.
+query II
+SELECT size, content[1:7] FROM read_text('hdfs://localhost:9000/test/data.csv')
+----
+30	id,name
+
+query II
+SELECT filename, size FROM read_blob('hdfs://localhost:9000/test/*.csv')
+----
+hdfs://localhost:9000/test/data.csv	30
+
+query I
+SELECT last_modified > TIMESTAMP '2020-01-01' FROM read_blob('hdfs://localhost:9000/test/*.csv')
+----
+true
+
+query I
+SELECT file FROM glob('hdfs://localhost:9000/permtest/**') ORDER BY file
+----
+hdfs://localhost:9000/permtest/locked/b.csv
+hdfs://localhost:9000/permtest/open/a.csv
+
+query I
+SELECT count(*) FROM glob('hdfs://localhost:9000/no/such/*')
+----
+0
+
+# The default file system, from core-site.xml.
+query I
+SELECT count(*) FROM 'hdfs:///test/data.csv'
+----
+3
+
+query I
+SELECT path FROM hdfs_stat('hdfs:///test/data.csv')
+----
+hdfs:///test/data.csv
+
+# NULL and mixed arguments.
+query I
+SELECT hdfs_exists(NULL)
+----
+NULL
+
+query II
+SELECT p, hdfs_exists(p) FROM (VALUES ('hdfs://localhost:9000/test'), (NULL), ('hdfs://localhost:9000/nope')) t(p) ORDER BY p NULLS LAST
+----
+hdfs://localhost:9000/nope	false
+hdfs://localhost:9000/test	true
+NULL	NULL
+
+statement error
+SELECT * FROM hdfs_ls(NULL)
+----
+Error
+
+query I
+SELECT count(*) FROM hdfs_ls('hdfs://localhost:9000/hidtest', include_hidden := NULL)
+----
+2
+
+# A failure names the path; an unreachable cluster is not a missing file.
+statement error
+SELECT * FROM 'hdfs://localhost:9000/iotest/missing.parquet'
+----
+missing.parquet
+
+statement error
+SELECT * FROM hdfs_stat('hdfs://localhost:9000/iotest/missing')
+----
+missing
+
+statement error
+SELECT hdfs_exists('hdfs://localhost:1/test')
+----
+localhost:1
+
+statement error
+COPY (SELECT 1) TO 'hdfs://localhost:9000/test/data.csv/child.csv'
+----
+data.csv
+
+# A LIMIT that stops a glob early leaves the session usable.
+query I
+SELECT count(*) FROM (SELECT * FROM hdfs_ls('hdfs://localhost:9000/**') LIMIT 1)
+----
+1
+
+# Attach a database file stored on HDFS.
+statement ok
+ATTACH 'hdfs://localhost:9000/iotest/db.duckdb' AS remote (READ_ONLY)
+
+query I
+SELECT sum(i) FROM remote.t
+----
+4950

@@ -1,5 +1,5 @@
 # Single-node HDFS used by the integration tests.
-# Brought up/down via test/scripts/hdfs_up.sh and hdfs_down.sh.
+# Managed by test/cluster.sh.
 services:
   hdfs:
     build: .

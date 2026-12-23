@@ -26,6 +26,18 @@
 
 use hdfs_native::HdfsError;
 
+/// Whether `path` holds glob characters. Escapes don't suppress detection:
+/// like DuckDB's globber, any of these characters selects glob mode, and the
+/// pattern itself then matches `\*` literally.
+pub fn is_pattern(path: &str) -> bool {
+    path.contains(['*', '?', '[', '{'])
+}
+
+/// The last component of a path.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 /// One component (one path level) of an expanded pattern.
 #[derive(Debug, PartialEq)]
 enum Component {
@@ -434,11 +446,7 @@ fn match_class(c: char, p: &[char], mut pi: usize) -> Option<usize> {
             pi += 1;
         }
     }
-    if found != invert {
-        Some(pi)
-    } else {
-        None
-    }
+    if found != invert { Some(pi) } else { None }
 }
 
 #[cfg(test)]
