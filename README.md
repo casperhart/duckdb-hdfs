@@ -1,9 +1,15 @@
 # DuckDB HDFS extension
 
 `hdfs` adds a native HDFS filesystem to DuckDB: read and write `hdfs://` URLs
-directly — no JVM, no `libhdfs`. It is backed by the pure-Rust
-[`hdfs-native`](https://github.com/Kimahriman/hdfs-native) client through a
-thin C FFI bridge (`hdfs-bridge/`).
+directly, with no JVM and no `libhdfs`. It is written in Rust, on the
+[`hdfs-native`](https://github.com/Kimahriman/hdfs-native) client and DuckDB's V2
+C API.
+
+> [!IMPORTANT]
+> The extension loads only into **DuckDB v2.1.0-alpha61673**. The part of the C
+> API that lets an extension add a filesystem is unstable until DuckDB v2.1.0, so
+> each build of the extension works with one build of DuckDB. For DuckDB 1.5, use
+> commit `5bc8d29`.
 
 ```sql
 -- Read
@@ -112,56 +118,63 @@ the client is created lazily.
 
 ## Building
 
-Requires a Rust toolchain (for the bridge) plus the usual DuckDB extension
-build prerequisites; dependencies are managed with vcpkg.
+You need a Rust toolchain, Python 3.11 or later, and `curl`.
 
 ```sh
-make            # builds hdfs-bridge (cargo) + the extension + duckdb
+make          # writes build/hdfs.duckdb_extension
+make shell    # opens DuckDB with the extension loaded
 ```
 
-Artifacts:
+`scripts/duckdb.sh` downloads the matching DuckDB CLI into `build/` and prints
+its path. To load the extension yourself, allow unsigned extensions:
 
-- `build/release/duckdb` — shell with the extension statically linked.
-- `build/release/extension/hdfs/hdfs.duckdb_extension` — loadable extension.
-- `build/release/test/unittest` — DuckDB test runner.
+```sh
+"$(scripts/duckdb.sh)" -unsigned -c "LOAD 'build/hdfs.duckdb_extension'; FROM 'hdfs:///data/users.csv'"
+```
 
 ## Testing
 
-Tests that don't need a cluster run with:
-
 ```sh
-make test
+make test               # unit tests, no cluster needed
+make lint
+
+test/cluster.sh up      # single-node HDFS in Docker, on ports 9000, 9866 and 9870
+make integration        # reseeds the cluster, then runs test/sql/*.test
+test/cluster.sh down
 ```
 
-The HDFS integration tests (`test/sql/hdfs.test`) run against a real
-single-node HDFS in Docker, gated behind `require-env HDFS_TEST_RUNNING`. To
-run them end-to-end (requires Docker):
+The SQL tests are SQLLogicTest files. DuckDB's own runner is published only for
+released versions, so `test/run.py` runs them through the CLI. It runs the files
+in parallel, so two files must not write to the same HDFS directory. A
+`# user:` line sets the HDFS user for a file.
 
-```sh
-make                              # ensure duckdb + extension are built
-test/scripts/run_hdfs_tests.sh    # builds image, starts HDFS, runs tests, tears down
-```
+The client reaches the DataNode because it advertises itself as `localhost` and
+`test/hdfs-conf/hdfs-site.xml` sets `dfs.client.use.datanode.hostname=true`.
 
-Or manage the cluster manually:
+`cargo bench` compares parallel and sequential directory walks. It needs the
+cluster and creates its own directory tree there.
 
-```sh
-test/scripts/hdfs_up.sh           # build image, start HDFS, seed fixtures under /test
-HDFS_TEST_RUNNING=1 HADOOP_CONF_DIR="$(pwd)/test/hdfs-conf" HADOOP_USER_NAME=hadoop \
-    build/release/test/unittest test/sql/hdfs.test
-test/scripts/hdfs_down.sh
-```
+## Updating DuckDB
 
-See `test/docker/` for the cluster definition. The one detail that makes HDFS
-reachable from the host is advertising the DataNode as `localhost` and setting
-`dfs.client.use.datanode.hostname=true` on the client
-(`test/hdfs-conf/hdfs-site.xml`).
+The `duckdb-neo` commit in `Cargo.toml` decides which DuckDB the extension is
+built for. Nothing else names the version, apart from the note at the top of this
+page.
+
+1. Set `rev` to a newer commit on the `main` branch of
+   [duckdb-rs](https://github.com/duckdb/duckdb-rs). Release branches there are
+   rebased, so a commit on one can disappear.
+2. Run `cargo update -p duckdb-neo`.
+3. Run `make integration`.
+
+If the C API changed, the compile errors are in `src/vfs.rs`, `src/functions.rs`,
+or `src/settings.rs`.
 
 ## Layout
 
-- `src/` — DuckDB extension (C++): `hdfs_extension.cpp` registers the filesystem
-  and settings; `hdfs_filesystem.cpp` implements the `FileSystem`;
-  `hdfs_functions.cpp` implements the metadata SQL functions.
-- `hdfs-bridge/` — Rust staticlib wrapping `hdfs-native` behind a C ABI; its
-  header (`hdfs-bridge/include/hdfs_bridge.h`) is generated from the Rust
-  definitions by cbindgen on `cargo build` (do not edit).
-- `test/` — SQL tests, Docker cluster, and helper scripts.
+| Path | Contents |
+|---|---|
+| `src/hdfs.rs` | HDFS operations by URL: connection reuse, reconnects, errors |
+| `src/client.rs`, `src/glob.rs` | Blocking client over `hdfs-native`, and glob matching |
+| `src/vfs.rs` | Safe trait over the C API's virtual filesystem, and the only unsafe code. Delete it when `duckdb-neo` offers one. |
+| `src/file_system.rs`, `src/functions.rs`, `src/settings.rs` | What DuckDB sees |
+| `scripts/`, `test/` | Packaging, SQL tests, and the Docker cluster |
