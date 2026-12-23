@@ -23,7 +23,11 @@ esac
 dir="$root/build/duckdb/$DUCKDB_RELEASE_VERSION"
 if [ ! -x "$dir/duckdb" ]; then
     echo "==> Downloading DuckDB $DUCKDB_RELEASE_VERSION" >&2
+    # Unpacked aside and moved, so an interrupted download is not mistaken for
+    # a complete one.
+    mkdir -p "$dir.partial"
+    curl -fsSL "$DUCKDB_RELEASE_URL/duckdb-cli-$dist.tar.gz" | tar -C "$dir.partial" -xzf -
     mkdir -p "$dir"
-    curl -fsSL "$DUCKDB_RELEASE_URL/duckdb-cli-$dist.tar.gz" | tar -C "$dir" -xzf -
+    mv "$dir.partial/duckdb" "$dir/duckdb"
 fi
 echo "$dir/duckdb"

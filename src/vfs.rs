@@ -54,6 +54,7 @@ pub trait File: Send + Sync + 'static {
     /// Write all of `data` at the end of the file.
     fn append(&self, data: &[u8]) -> Result<()>;
 
+    /// Finish the file and publish what was written.
     fn close(&self) -> Result<()>;
 }
 
@@ -63,6 +64,9 @@ pub trait FileSystem: Send + Sync + 'static {
     type File: File;
 
     fn open(&self, path: &str, mode: OpenMode) -> Result<Self::File>;
+
+    /// Discard a file whose write failed, instead of closing it.
+    fn abort(&self, file: &Self::File) -> Result<()>;
 
     /// `None` when nothing exists at `path`.
     fn stat(&self, path: &str) -> Result<Option<Metadata>>;
@@ -300,6 +304,7 @@ pub fn register<F: FileSystem>(
     call!(duckdb_v2_vfs_set_user_data, vfs, &mut opaque(file_system))?;
     call!(duckdb_v2_vfs_set_file_open_callback, vfs, Some(open::<F>))?;
     call!(duckdb_v2_vfs_set_file_close_callback, vfs, Some(close::<F>))?;
+    call!(duckdb_v2_vfs_set_file_abort_callback, vfs, Some(abort::<F>))?;
     call!(
         duckdb_v2_vfs_set_file_read_at_callback,
         vfs,
@@ -377,15 +382,23 @@ fn known_modified(view: ffi::duckdb_v2_file_metadata_view_handle) -> Result<Opti
     Ok(known.then_some(modified))
 }
 
-fn open_mode(flags: &[ffi::DUCKDB_V2_FILE_FLAG]) -> OpenMode {
+/// Files are written front to back, so nothing can be opened for both reading
+/// and writing. DuckDB asks for that when it attaches a writable database.
+fn open_mode(flags: &[ffi::DUCKDB_V2_FILE_FLAG]) -> Result<OpenMode> {
     use ffi::DUCKDB_V2_FILE_FLAG as Flag;
     let has = |flag| flags.contains(&flag);
-    if has(Flag::DUCKDB_V2_FILE_FLAG_WRITE) || has(Flag::DUCKDB_V2_FILE_FLAG_APPEND) {
-        OpenMode::Write {
-            overwrite: has(Flag::DUCKDB_V2_FILE_FLAG_CREATE_NEW),
-        }
-    } else {
-        OpenMode::Read
+    let write = has(Flag::DUCKDB_V2_FILE_FLAG_WRITE) || has(Flag::DUCKDB_V2_FILE_FLAG_APPEND);
+    match (has(Flag::DUCKDB_V2_FILE_FLAG_READ), write) {
+        (true, true) => Err(Error {
+            code: DuckDBError::IoGeneral,
+            message: "this file system cannot open a file for both reading and writing; attach databases as READ_ONLY"
+                .to_owned(),
+        }),
+        (_, true) => Ok(OpenMode::Write {
+            overwrite: has(Flag::DUCKDB_V2_FILE_FLAG_CREATE_NEW)
+                && !has(Flag::DUCKDB_V2_FILE_FLAG_EXCLUSIVE_CREATE),
+        }),
+        _ => Ok(OpenMode::Read),
     }
 }
 
@@ -412,7 +425,7 @@ unsafe extern "C" fn open<F: FileSystem>(
                 slice(flags, flag_count),
             )
         };
-        let mode = open_mode(flags);
+        let mode = open_mode(flags)?;
         let file = file_system.open(path, mode)?;
         if !file.is_seekable() {
             call!(
@@ -441,6 +454,17 @@ unsafe extern "C" fn close<F: FileSystem>(
     err: *mut ffi::duckdb_v2_error_info_handle,
 ) {
     guard(err, || unsafe { open_file::<F>(file) }.file.close());
+}
+
+unsafe extern "C" fn abort<F: FileSystem>(
+    info: ffi::duckdb_v2_vfs_info_handle,
+    _op_info: ffi::duckdb_v2_vfs_file_abort_info_handle,
+    file: *mut c_void,
+    err: *mut ffi::duckdb_v2_error_info_handle,
+) {
+    guard(err, || unsafe {
+        file_system::<F>(info)?.abort(&open_file::<F>(file).file)
+    });
 }
 
 unsafe extern "C" fn read_at<F: FileSystem>(
@@ -629,9 +653,12 @@ mod test {
     #[test]
     fn only_create_new_overwrites() {
         let write = Flag::DUCKDB_V2_FILE_FLAG_WRITE;
-        assert_eq!(open_mode(&[Flag::DUCKDB_V2_FILE_FLAG_READ]), OpenMode::Read);
         assert_eq!(
-            open_mode(&[write, Flag::DUCKDB_V2_FILE_FLAG_CREATE_NEW]),
+            open_mode(&[Flag::DUCKDB_V2_FILE_FLAG_READ]).unwrap(),
+            OpenMode::Read
+        );
+        assert_eq!(
+            open_mode(&[write, Flag::DUCKDB_V2_FILE_FLAG_CREATE_NEW]).unwrap(),
             OpenMode::Write { overwrite: true }
         );
         for flag in [
@@ -639,9 +666,31 @@ mod test {
             Flag::DUCKDB_V2_FILE_FLAG_APPEND,
         ] {
             assert_eq!(
-                open_mode(&[write, flag]),
+                open_mode(&[write, flag]).unwrap(),
                 OpenMode::Write { overwrite: false }
             );
         }
+    }
+
+    #[test]
+    fn exclusive_create_never_overwrites() {
+        let flags = [
+            Flag::DUCKDB_V2_FILE_FLAG_WRITE,
+            Flag::DUCKDB_V2_FILE_FLAG_CREATE_NEW,
+            Flag::DUCKDB_V2_FILE_FLAG_EXCLUSIVE_CREATE,
+        ];
+        assert_eq!(
+            open_mode(&flags).unwrap(),
+            OpenMode::Write { overwrite: false }
+        );
+    }
+
+    #[test]
+    fn read_write_is_refused() {
+        let flags = [
+            Flag::DUCKDB_V2_FILE_FLAG_READ,
+            Flag::DUCKDB_V2_FILE_FLAG_WRITE,
+        ];
+        assert!(open_mode(&flags).is_err());
     }
 }

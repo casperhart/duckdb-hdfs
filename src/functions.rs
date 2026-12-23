@@ -1,6 +1,6 @@
 //! The metadata SQL functions: `hdfs_ls`, `hdfs_stat` and `hdfs_exists`.
 
-use std::borrow::Cow;
+use std::borrow::Borrow;
 use std::sync::{Arc, Mutex};
 
 use duckdb_neo::{
@@ -21,7 +21,7 @@ use duckdb_neo::{
 };
 
 use crate::client::WalkOptions;
-use crate::hdfs::{Entry, GlobStream, Hdfs};
+use crate::hdfs::{Entry, GlobStream, Hdfs, lock};
 use crate::{glob, settings};
 
 const SKIP_PERMISSION_ERRORS: &str = "skip_permission_errors";
@@ -114,7 +114,7 @@ enum Rows {
 impl Rows {
     fn next(&mut self, max: usize) -> Result<Vec<Entry>> {
         match self {
-            Self::Stream(stream) => Ok(stream.next(max)?),
+            Self::Stream(stream) => stream.next(max),
             Self::Ready(entries) => Ok(entries.take(max).collect()),
         }
     }
@@ -202,60 +202,43 @@ impl TableFunctionCallbacks for MetadataFunction {
         let rows = input
             .global_state()?
             .ok_or_else(|| Error::internal("hdfs scan state is missing"))?;
-        let entries = rows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .next(output.capacity()?)?;
+        let entries = lock(rows).next(output.capacity()?)?;
 
-        write_text(output, 0, &entries, |e| e.url.as_str().into())?;
-        write_text(output, 1, &entries, |e| e.name().into())?;
-        write_text(output, 2, &entries, |e| {
-            if e.is_dir { "directory" } else { "file" }.into()
+        write::<String, _>(output, 0, &entries, |e| Some(e.url.as_str()))?;
+        write::<String, _>(output, 1, &entries, |e| Some(e.name()))?;
+        write::<String, _>(output, 2, &entries, |e| {
+            Some(if e.is_dir { "directory" } else { "file" })
         })?;
-        write(output, 3, &entries, |e| Some(e.size))?;
-        write_text(output, 4, &entries, |e| e.owner.as_str().into())?;
-        write_text(output, 5, &entries, |e| e.group.as_str().into())?;
-        write_text(output, 6, &entries, |e| {
-            permission_string(e.permission).into()
+        write::<i64, _>(output, 3, &entries, |e| Some(e.size))?;
+        write::<String, _>(output, 4, &entries, |e| Some(e.owner.as_str()))?;
+        write::<String, _>(output, 5, &entries, |e| Some(e.group.as_str()))?;
+        write::<String, _>(output, 6, &entries, |e| {
+            Some(permission_string(e.permission))
         })?;
-        write(output, 7, &entries, |e| Some(e.permission))?;
-        write(output, 8, &entries, |e| e.replication)?;
-        write(output, 9, &entries, |e| e.block_size)?;
-        write(output, 10, &entries, |e| {
-            Some(TimestampValue(e.modified_ms * 1000))
+        write::<u16, _>(output, 7, &entries, |e| Some(e.permission))?;
+        write::<i32, _>(output, 8, &entries, |e| e.replication)?;
+        write::<i64, _>(output, 9, &entries, |e| e.block_size)?;
+        write::<TimestampValue, _>(output, 10, &entries, |e| {
+            Some(TimestampValue(e.modified_us))
         })?;
-        write(output, 11, &entries, |e| {
-            Some(TimestampValue(e.accessed_ms * 1000))
+        write::<TimestampValue, _>(output, 11, &entries, |e| {
+            Some(TimestampValue(e.accessed_us))
         })
     }
 }
 
-fn write<T: WritableNativeElement<Write = T>>(
+/// Fill a column with one value per entry.
+fn write<'e, T: WritableNativeElement, V: Borrow<T::Write>>(
     output: &mut DataChunk<'_>,
     column: usize,
-    entries: &[Entry],
-    value: impl Fn(&Entry) -> Option<T>,
+    entries: &'e [Entry],
+    value: impl Fn(&'e Entry) -> Option<V>,
 ) -> Result<()> {
     let mut vector = output.get_vector_at_mut::<T>(column)?;
     vector.set_size(entries.len())?;
     let mut writer = vector.writer()?;
     for (row, entry) in entries.iter().enumerate() {
-        writer.set_option(row, value(entry).as_ref())?;
-    }
-    Ok(())
-}
-
-fn write_text(
-    output: &mut DataChunk<'_>,
-    column: usize,
-    entries: &[Entry],
-    value: impl Fn(&Entry) -> Cow<'_, str>,
-) -> Result<()> {
-    let mut vector = output.get_vector_at_mut::<String>(column)?;
-    vector.set_size(entries.len())?;
-    let mut writer = vector.writer()?;
-    for (row, entry) in entries.iter().enumerate() {
-        writer.set(row, &value(entry))?;
+        writer.set_option(row, value(entry).as_ref().map(|v| v.borrow()))?;
     }
     Ok(())
 }

@@ -20,7 +20,66 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::glob::{self, GlobPlan, Pos};
-use crate::hdfs::ErrorKind;
+
+/// The kinds of failure callers act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    NotFound,
+    Permission,
+    /// Connect, RPC or SASL failure: the client may be stale.
+    Connection,
+    Other,
+}
+
+impl From<&HdfsError> for ErrorKind {
+    fn from(err: &HdfsError) -> Self {
+        match err {
+            HdfsError::FileNotFound(_) => Self::NotFound,
+            HdfsError::RPCError(class, _) | HdfsError::FatalRPCError(class, _) => {
+                Self::from_java_class(class)
+            }
+            HdfsError::SASLError(_)
+            | HdfsError::GSSAPIError(..)
+            | HdfsError::NoSASLMechanism
+            | HdfsError::DataTransferError(_)
+            | HdfsError::BlocksNotFound(_) => Self::Connection,
+            HdfsError::IOError(io) => Self::from_io(io.kind()),
+            _ => Self::Other,
+        }
+    }
+}
+
+impl ErrorKind {
+    /// Classify a server-side exception by its Java class name.
+    fn from_java_class(class: &str) -> Self {
+        let is = |name| class.contains(name);
+        if is("AccessControlException") || is("SecurityException") {
+            Self::Permission
+        } else if is("FileNotFoundException") {
+            Self::NotFound
+        } else if is("StandbyException") || is("RetriableException") {
+            Self::Connection
+        } else {
+            Self::Other
+        }
+    }
+
+    fn from_io(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind as Io;
+        match kind {
+            Io::NotFound => Self::NotFound,
+            Io::PermissionDenied => Self::Permission,
+            Io::ConnectionRefused
+            | Io::ConnectionReset
+            | Io::ConnectionAborted
+            | Io::NotConnected
+            | Io::BrokenPipe
+            | Io::TimedOut
+            | Io::UnexpectedEof => Self::Connection,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// The process-wide Tokio runtime that drives all HDFS IO. Created on first
 /// use and kept alive for the life of the process. A failure to start it is
@@ -163,7 +222,7 @@ impl HdfsReader {
     }
 
     /// Read exactly `buf.len()` bytes starting at `offset`. The caller must
-    /// ensure the range lies within the file. Thread-safe: takes `&self`.
+    /// ensure the range lies within the file.
     pub fn read_at(&self, buf: &mut [u8], offset: usize) -> Result<(), HdfsError> {
         self.rt.block_on(self.inner.read_range_buf(buf, offset))
     }
@@ -244,8 +303,7 @@ impl Drop for ListStream {
 impl ListStream {
     /// Fetch the next batch of entries (at most `max_entries`, clamped to at
     /// least 1), blocking until one is available. An empty batch means the
-    /// listing is exhausted. Not thread-safe; drive each stream from one
-    /// thread at a time.
+    /// listing is exhausted.
     pub fn next_batch(&mut self, max_entries: usize) -> Result<Vec<FileStatus>, HdfsError> {
         if let Some(e) = self.pending_error.take() {
             return Err(e);
@@ -378,5 +436,24 @@ mod test {
         let a = shared_runtime().unwrap();
         let b = shared_runtime().unwrap();
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn server_exceptions_are_classified() {
+        for (class, kind) in [
+            (
+                "org.apache.hadoop.security.AccessControlException",
+                ErrorKind::Permission,
+            ),
+            ("java.io.FileNotFoundException", ErrorKind::NotFound),
+            (
+                "org.apache.hadoop.ipc.StandbyException",
+                ErrorKind::Connection,
+            ),
+            ("java.io.IOException", ErrorKind::Other),
+        ] {
+            let err = HdfsError::RPCError(class.into(), String::new());
+            assert_eq!(ErrorKind::from(&err), kind, "{class}");
+        }
     }
 }

@@ -5,9 +5,10 @@ Usage: test/run.py <duckdb cli> <extension> [file.test ...]
 
 DuckDB's own test runner is only published for released versions, and the
 extension currently needs an unreleased one. This covers the part of the format
-the tests here use: `statement ok|error`, `query` with literal rows, `require`,
-`require-env` and `# user:`, which sets HADOOP_USER_NAME for the file. Files run
-in parallel, each in its own CLI process, so they must not share HDFS paths.
+the tests here use: `statement ok|error`, `query` with literal rows, and
+`# user:`, which sets HADOOP_USER_NAME for the file. `require` and `require-env`
+are ignored. Files run in parallel, each in its own CLI process, so they must not
+share HDFS paths.
 """
 
 import concurrent.futures
@@ -28,6 +29,7 @@ class Session:
     """One CLI process, driven a statement at a time."""
 
     def __init__(self, cli, extension, user):
+        # Under an AI agent the CLI prints a notice and formats errors as JSON.
         env = {k: v for k, v in os.environ.items() if k not in ("AI_AGENT", "CLAUDECODE")}
         env.setdefault("HADOOP_CONF_DIR", str(ROOT / "hdfs-conf"))
         env["HADOOP_USER_NAME"] = user
@@ -37,10 +39,9 @@ class Session:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         self.lines = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
-        if extension:
-            _, error = self.run(f"LOAD '{extension}'")
-            if error:
-                raise RuntimeError(error)
+        _, error = self.run(f"LOAD '{extension}'")
+        if error:
+            raise RuntimeError(error)
 
     def _pump(self):
         for line in self.process.stdout:
@@ -63,7 +64,8 @@ class Session:
 
     def close(self):
         self.process.stdin.close()
-        self.process.wait(timeout=TIMEOUT)
+        if (code := self.process.wait(timeout=TIMEOUT)) < 0:
+            raise RuntimeError(f"the CLI was killed by signal {-code} on exit")
 
 
 def parse(path):

@@ -1,51 +1,60 @@
 //! [`Hdfs`] as a DuckDB file system.
 
+use std::fmt::Display;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use duckdb_neo::{Error, Result, connection::Context, error::DuckDBError};
+use duckdb_neo::{Error, Result, connection::Context};
 
 use crate::client::{HdfsReader, HdfsWriter};
-use crate::hdfs::{Entry, Hdfs};
+use crate::hdfs::{Entry, Hdfs, io_error, lock};
 use crate::settings;
 use crate::vfs::{File, FileSystem, FileType, Listing, Metadata, OpenMode};
+
+/// An open file, with its URL for error messages.
+pub struct HdfsFile {
+    url: String,
+    handle: Handle,
+}
 
 #[expect(
     clippy::large_enum_variant,
     reason = "one per open file, and already on the heap"
 )]
-pub enum HdfsFile {
+enum Handle {
     Reader(HdfsReader),
     Writer {
-        /// `None` once closed.
+        /// `None` once closed or aborted.
         writer: Mutex<Option<HdfsWriter>>,
         written: AtomicU64,
     },
 }
 
-fn io_error(message: impl Into<String>) -> Error {
-    Error {
-        code: DuckDBError::IoGeneral,
-        message: message.into(),
+impl HdfsFile {
+    fn error(&self, action: &str, cause: impl Display) -> Error {
+        io_error(format!(
+            "Failed to {action} HDFS file '{}': {cause}",
+            self.url
+        ))
     }
 }
 
 impl File for HdfsFile {
     fn size(&self) -> u64 {
-        match self {
-            Self::Reader(reader) => reader.file_length() as u64,
-            Self::Writer { written, .. } => written.load(Ordering::Acquire),
+        match &self.handle {
+            Handle::Reader(reader) => reader.file_length() as u64,
+            Handle::Writer { written, .. } => written.load(Ordering::Acquire),
         }
     }
 
     /// HDFS files are append-only.
     fn is_seekable(&self) -> bool {
-        matches!(self, Self::Reader(_))
+        matches!(self.handle, Handle::Reader(_))
     }
 
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize> {
-        let Self::Reader(reader) = self else {
-            return Err(io_error("HDFS file not opened for reading"));
+        let Handle::Reader(reader) = &self.handle else {
+            return Err(self.error("read", "not opened for reading"));
         };
         let remaining = self.size().saturating_sub(offset);
         let len = buffer
@@ -54,35 +63,30 @@ impl File for HdfsFile {
         if len > 0 {
             reader
                 .read_at(&mut buffer[..len], offset as usize)
-                .map_err(|e| {
-                    io_error(format!("Failed to read HDFS file at offset {offset}: {e}"))
-                })?;
+                .map_err(|e| self.error("read", format_args!("at offset {offset}: {e}")))?;
         }
         Ok(len)
     }
 
     fn append(&self, data: &[u8]) -> Result<()> {
-        let Self::Writer { writer, written } = self else {
-            return Err(io_error("HDFS file not opened for writing"));
+        let Handle::Writer { writer, written } = &self.handle else {
+            return Err(self.error("write", "not opened for writing"));
         };
-        let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
-        writer
+        lock(writer)
             .as_mut()
-            .ok_or_else(|| io_error("HDFS file already closed"))?
+            .ok_or_else(|| self.error("write", "already closed"))?
             .write(data)
-            .map_err(|e| io_error(format!("Failed to write to HDFS file: {e}")))?;
+            .map_err(|e| self.error("write", e))?;
         written.fetch_add(data.len() as u64, Ordering::Release);
         Ok(())
     }
 
     fn close(&self) -> Result<()> {
-        let Self::Writer { writer, .. } = self else {
+        let Handle::Writer { writer, .. } = &self.handle else {
             return Ok(());
         };
-        match writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            Some(writer) => writer
-                .close()
-                .map_err(|e| io_error(format!("Failed to close HDFS file: {e}"))),
+        match lock(writer).take() {
+            Some(writer) => writer.close().map_err(|e| self.error("close", e)),
             None => Ok(()),
         }
     }
@@ -97,7 +101,7 @@ impl From<&Entry> for Metadata {
                 FileType::Regular
             },
             size: entry.size as u64,
-            modified_us: Some(entry.modified_ms * 1000),
+            modified_us: Some(entry.modified_us),
         }
     }
 }
@@ -106,13 +110,32 @@ impl FileSystem for Hdfs {
     type File = HdfsFile;
 
     fn open(&self, path: &str, mode: OpenMode) -> Result<HdfsFile> {
-        Ok(match mode {
-            OpenMode::Read => HdfsFile::Reader(Hdfs::open(self, path)?),
-            OpenMode::Write { overwrite } => HdfsFile::Writer {
+        let handle = match mode {
+            OpenMode::Read => Handle::Reader(Hdfs::open(self, path)?),
+            OpenMode::Write { overwrite } => Handle::Writer {
                 writer: Mutex::new(Some(self.create(path, overwrite)?)),
                 written: AtomicU64::new(0),
             },
+        };
+        Ok(HdfsFile {
+            url: path.to_owned(),
+            handle,
         })
+    }
+
+    /// The path is visible from the moment it is created, so a partial file has
+    /// to be deleted: anyone reading it would take it for a complete one.
+    fn abort(&self, file: &HdfsFile) -> Result<()> {
+        let Handle::Writer { writer, .. } = &file.handle else {
+            return Ok(());
+        };
+        match lock(writer).take() {
+            Some(writer) => {
+                drop(writer);
+                Hdfs::remove_file(self, &file.url)
+            }
+            None => Ok(()),
+        }
     }
 
     fn stat(&self, path: &str) -> Result<Option<Metadata>> {
@@ -144,18 +167,18 @@ impl FileSystem for Hdfs {
     }
 
     fn create_directory(&self, path: &str) -> Result<()> {
-        Ok(Hdfs::create_directory(self, path)?)
+        Hdfs::create_directory(self, path)
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {
-        Ok(Hdfs::remove_file(self, path)?)
+        Hdfs::remove_file(self, path)
     }
 
     fn remove_directory(&self, path: &str) -> Result<()> {
-        Ok(Hdfs::remove_directory(self, path)?)
+        Hdfs::remove_directory(self, path)
     }
 
     fn rename(&self, source: &str, target: &str) -> Result<()> {
-        Ok(Hdfs::rename(self, source, target)?)
+        Hdfs::rename(self, source, target)
     }
 }

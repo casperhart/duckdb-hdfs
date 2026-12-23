@@ -9,7 +9,7 @@ C API.
 > The extension loads only into **DuckDB v2.1.0-alpha61673**. The part of the C
 > API that lets an extension add a filesystem is unstable until DuckDB v2.1.0, so
 > each build of the extension works with one build of DuckDB. For DuckDB 1.5, use
-> commit `5bc8d29`.
+> the `v1.5` branch.
 
 ```sql
 -- Read

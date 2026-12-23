@@ -74,13 +74,13 @@ fn main() {
         .with_io_runtime(rt.handle().clone())
         .build()
         .unwrap();
-    let seq = bench("sequential (baseline)", 3, || {
+    let seq = bench("sequential (baseline)", 3, None, || {
         let (total, n) = run_sequential(&rt, &seq_client);
         (total, None, n)
     });
 
     for par in [1, 4, 16, 64] {
-        bench_vs(&format!("stream par={par}"), 5, seq, || {
+        bench(&format!("stream par={par}"), 5, Some(seq), || {
             let (total, first, n) = run_stream(&client, par);
             (total, Some(first), n)
         });
@@ -95,17 +95,17 @@ fn main() {
 
 type Sample = (Duration, Option<Duration>, usize);
 
-fn bench(name: &str, iters: usize, mut f: impl FnMut() -> Sample) -> Duration {
+/// Returns the mean time; a `baseline` adds the speedup over it to the report.
+fn bench(
+    name: &str,
+    iters: usize,
+    baseline: Option<Duration>,
+    mut f: impl FnMut() -> Sample,
+) -> Duration {
     f(); // warmup
     let samples: Vec<Sample> = (0..iters).map(|_| f()).collect();
-    report(name, &samples, None);
+    report(name, &samples, baseline);
     mean(&samples)
-}
-
-fn bench_vs(name: &str, iters: usize, baseline: Duration, mut f: impl FnMut() -> Sample) {
-    f(); // warmup
-    let samples: Vec<Sample> = (0..iters).map(|_| f()).collect();
-    report(name, &samples, Some(baseline));
 }
 
 fn mean(samples: &[Sample]) -> Duration {

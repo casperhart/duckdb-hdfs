@@ -49,7 +49,7 @@ seed() {
     "$duckdb" -init /dev/null -c "COPY (SELECT range AS id, 'v' || range AS name FROM range(5))
         TO '$stage/test/data.parquet' (FORMAT parquet);
         ATTACH '$stage/iotest/db.duckdb' AS db; CREATE TABLE db.t AS SELECT range AS i FROM range(100);
-        DETACH db" &>/dev/null
+        DETACH db" >/dev/null
     cp "$stage/test/data.parquet" "$stage/test/nested/more.parquet"
 
     # Streamed, not `docker cp`, which would keep the host's user ID.

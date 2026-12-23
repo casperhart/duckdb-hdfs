@@ -8,108 +8,29 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use duckdb_neo::error::DuckDBError;
+use duckdb_neo::{Error, Result, error::DuckDBError};
 use hdfs_native::HdfsError;
 use hdfs_native::client::FileStatus;
 
-use crate::client::{HdfsClient, HdfsReader, HdfsWriter, ListStream, WalkOptions};
+use crate::client::{ErrorKind, HdfsClient, HdfsReader, HdfsWriter, ListStream, WalkOptions};
 use crate::glob;
 
 pub const SCHEME: &str = "hdfs://";
 
-/// The kinds of failure callers act on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    NotFound,
-    Permission,
-    /// Connect, RPC or SASL failure: the client may be stale.
-    Connection,
-    Other,
-}
-
-impl From<&HdfsError> for ErrorKind {
-    fn from(err: &HdfsError) -> Self {
-        match err {
-            HdfsError::FileNotFound(_) => Self::NotFound,
-            HdfsError::RPCError(class, _) | HdfsError::FatalRPCError(class, _) => {
-                Self::from_java_class(class)
-            }
-            HdfsError::SASLError(_)
-            | HdfsError::GSSAPIError(..)
-            | HdfsError::NoSASLMechanism
-            | HdfsError::DataTransferError(_)
-            | HdfsError::BlocksNotFound(_) => Self::Connection,
-            HdfsError::IOError(io) => Self::from_io(io.kind()),
-            _ => Self::Other,
-        }
+fn hdfs_error(context: impl Display, err: &HdfsError) -> Error {
+    Error {
+        code: match ErrorKind::from(err) {
+            ErrorKind::NotFound => DuckDBError::IoFileNotFound,
+            _ => DuckDBError::IoGeneral,
+        },
+        message: format!("{context}: {err}"),
     }
 }
 
-impl ErrorKind {
-    /// Classify a server-side exception by its Java class name.
-    fn from_java_class(class: &str) -> Self {
-        let is = |name| class.contains(name);
-        if is("AccessControlException") || is("SecurityException") {
-            Self::Permission
-        } else if is("FileNotFoundException") {
-            Self::NotFound
-        } else if is("StandbyException") || is("RetriableException") {
-            Self::Connection
-        } else {
-            Self::Other
-        }
-    }
-
-    fn from_io(kind: std::io::ErrorKind) -> Self {
-        use std::io::ErrorKind as Io;
-        match kind {
-            Io::NotFound => Self::NotFound,
-            Io::PermissionDenied => Self::Permission,
-            Io::ConnectionRefused
-            | Io::ConnectionReset
-            | Io::ConnectionAborted
-            | Io::NotConnected
-            | Io::BrokenPipe
-            | Io::TimedOut
-            | Io::UnexpectedEof => Self::Connection,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct Error {
-    pub kind: ErrorKind,
-    pub message: String,
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-    fn new(context: impl Display, err: &HdfsError) -> Self {
-        Self {
-            kind: err.into(),
-            message: format!("{context}: {err}"),
-        }
-    }
-
-    fn other(message: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::Other,
-            message: message.into(),
-        }
-    }
-}
-
-impl From<Error> for duckdb_neo::Error {
-    fn from(err: Error) -> Self {
-        Self {
-            code: match err.kind {
-                ErrorKind::NotFound => DuckDBError::IoFileNotFound,
-                _ => DuckDBError::IoGeneral,
-            },
-            message: err.message,
-        }
+pub fn io_error(message: impl Into<String>) -> Error {
+    Error {
+        code: DuckDBError::IoGeneral,
+        message: message.into(),
     }
 }
 
@@ -162,8 +83,9 @@ pub struct Entry {
     pub replication: Option<i32>,
     /// Files only.
     pub block_size: Option<i64>,
-    pub modified_ms: i64,
-    pub accessed_ms: i64,
+    /// Microseconds since the epoch, like `accessed_us`.
+    pub modified_us: i64,
+    pub accessed_us: i64,
 }
 
 impl Entry {
@@ -185,8 +107,8 @@ impl Entry {
             permission: status.permission,
             replication: status.replication.filter(|_| is_file).map(|r| r as i32),
             block_size: status.blocksize.filter(|_| is_file).map(|b| b as i64),
-            modified_ms: status.modification_time as i64,
-            accessed_ms: status.access_time as i64,
+            modified_us: status.modification_time as i64 * 1000,
+            accessed_us: status.access_time as i64 * 1000,
         }
     }
 
@@ -210,7 +132,7 @@ impl Connection {
         let authority = self.authority.as_deref();
         let client = HdfsClient::connect(authority).map_err(|e| {
             let name = authority.unwrap_or("default fs");
-            Error::new(format!("Failed to connect to HDFS ({name})"), &e)
+            hdfs_error(format!("Failed to connect to HDFS ({name})"), &e)
         })?;
         Ok(Arc::clone(slot.insert(Arc::new(client))))
     }
@@ -237,14 +159,14 @@ impl Connection {
                     retried = true;
                     self.invalidate(&client);
                 }
-                Err(e) => return Err(Error::new(context, &e)),
+                Err(e) => return Err(hdfs_error(context, &e)),
             }
         }
     }
 }
 
 /// Recover from poisoning: every critical section leaves its value valid.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -300,7 +222,7 @@ impl Hdfs {
     pub fn try_stat(&self, url: &str) -> Result<Option<Entry>> {
         match self.stat(url) {
             Ok(entry) => Ok(Some(entry)),
-            Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+            Err(e) if e.code == DuckDBError::IoFileNotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -351,7 +273,7 @@ impl Hdfs {
     pub fn rename(&self, source: &str, target: &str) -> Result<()> {
         let (from, to) = (Location::parse(source), Location::parse(target));
         if from.authority != to.authority {
-            return Err(Error::other(format!(
+            return Err(io_error(format!(
                 "Cannot move HDFS files across different NameNodes ('{source}' -> '{target}')"
             )));
         }
@@ -388,7 +310,7 @@ impl GlobStream {
     }
 
     fn error(pattern: &str, err: &HdfsError) -> Error {
-        Error::new(format_args!("Failed to glob HDFS pattern '{pattern}'"), err)
+        hdfs_error(format_args!("Failed to glob HDFS pattern '{pattern}'"), err)
     }
 
     /// The next entries, at most `max`, blocking until one arrives. Empty once
@@ -429,25 +351,6 @@ mod test {
             ("/a/b", None, "/a/b"),
         ] {
             assert_eq!(Location::parse(url), Location { authority, path }, "{url}");
-        }
-    }
-
-    #[test]
-    fn server_exceptions_are_classified() {
-        for (class, kind) in [
-            (
-                "org.apache.hadoop.security.AccessControlException",
-                ErrorKind::Permission,
-            ),
-            ("java.io.FileNotFoundException", ErrorKind::NotFound),
-            (
-                "org.apache.hadoop.ipc.StandbyException",
-                ErrorKind::Connection,
-            ),
-            ("java.io.IOException", ErrorKind::Other),
-        ] {
-            let err = HdfsError::RPCError(class.into(), String::new());
-            assert_eq!(ErrorKind::from(&err), kind, "{class}");
         }
     }
 }

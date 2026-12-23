@@ -147,6 +147,37 @@ SELECT count(*) FROM (SELECT * FROM hdfs_ls('hdfs://localhost:9000/**') LIMIT 1)
 ----
 1
 
+# A write that fails partway leaves no truncated file behind, whether or not the
+# target existed.
+statement ok
+COPY (SELECT 1 AS a) TO 'hdfs://localhost:9000/iotest/fail/old.csv'
+
+statement error
+COPY (SELECT CASE WHEN range = 900000 THEN error('boom') ELSE range END FROM range(1000000)) TO 'hdfs://localhost:9000/iotest/fail/old.csv' (USE_TMP_FILE false)
+----
+boom
+
+statement error
+COPY (SELECT CASE WHEN range = 900000 THEN error('boom') ELSE range END FROM range(1000000)) TO 'hdfs://localhost:9000/iotest/fail/new.csv'
+----
+boom
+
+query I
+SELECT count(*) FROM hdfs_ls('hdfs://localhost:9000/iotest/fail')
+----
+0
+
+# HDFS files are append-only, so a database can only be attached to read.
+statement error
+ATTACH 'hdfs://localhost:9000/iotest/new.duckdb' AS writable
+----
+READ_ONLY
+
+query I
+SELECT hdfs_exists('hdfs://localhost:9000/iotest/new.duckdb')
+----
+false
+
 # Attach a database file stored on HDFS.
 statement ok
 ATTACH 'hdfs://localhost:9000/iotest/db.duckdb' AS remote (READ_ONLY)

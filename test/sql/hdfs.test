@@ -230,6 +230,7 @@ data.parquet	file
 statement error
 SELECT * FROM hdfs_stat('hdfs://localhost:9000/test/does_not_exist');
 ----
+does_not_exist
 
 # hdfs_exists is a scalar boolean predicate (true for files and directories).
 query I
@@ -398,3 +399,4 @@ TO 'hdfs://localhost:9000/test/nested/part' (FORMAT parquet, PARTITION_BY (p), O
 statement error
 SELECT * FROM read_csv('hdfs://localhost:9000/test/does_not_exist.csv');
 ----
+does_not_exist
